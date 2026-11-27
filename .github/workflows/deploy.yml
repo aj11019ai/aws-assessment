@@ -111,6 +111,8 @@ jobs:
         with: { node-version: 24 }
       - uses: aws-actions/setup-sam@v2
         with: { use-installer: true }
+      - name: Install esbuild (used by sam build)
+        run: npm install -g esbuild@0.23.1
       - name: SAM build and deploy
         working-directory: backend-lambda
         run: |
