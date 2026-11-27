@@ -13,8 +13,12 @@ terraform workspace select -or-create "$ENV"
 
 # 1) Create the ECR repository first, so an image exists before the ECS service starts
 terraform apply -auto-approve -var-file="env/${ENV}.tfvars" -target=aws_ecr_repository.graphql
-REPO_URL="$(terraform output -raw ecr_repository_url)"
-REGION="$(grep -E '^region' "env/${ENV}.tfvars" | cut -d'"' -f2)"; REGION="${REGION:-ap-south-1}"
+PROJECT="$(grep -E '^project' "env/${ENV}.tfvars" | cut -d'"' -f2 || true)"; PROJECT="${PROJECT:-gqlapp}"
+REGION="$(grep -E '^region' "env/${ENV}.tfvars" | cut -d'"' -f2 || true)"; REGION="${REGION:-ap-south-1}"
+REPO_URL="$(aws ecr describe-repositories --region "$REGION" \
+  --repository-names "${PROJECT}-${ENV}-graphql" \
+  --query 'repositories[0].repositoryUri' --output text)"
+case "$REPO_URL" in ""|None) echo "ECR repo ${PROJECT}-${ENV}-graphql not found"; exit 1;; esac
 
 aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "${REPO_URL%%/*}"
 docker build --platform linux/amd64 -t "${REPO_URL}:bootstrap" "$ROOT/backend-fargate"

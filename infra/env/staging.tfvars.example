@@ -1,6 +1,7 @@
 environment  = "staging"
 region       = "ap-south-1"
 github_repo  = "YOUR-GITHUB-USER/YOUR-REPO"
+github_repo_subject  =  "YOUR-GITHUB-USER@id_from_OIDC/YOUR-REPO@id_from_OIDC"
 alarm_email  = "you@example.com"
 
 # cost-optimised demo settings

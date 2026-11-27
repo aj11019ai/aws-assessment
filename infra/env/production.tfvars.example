@@ -1,6 +1,7 @@
 environment  = "production"
 region       = "ap-south-1"
 github_repo  = "YOUR-GITHUB-USER/YOUR-REPO"
+github_repo_subject  = "YOUR-GITHUB-USER@id_from_OIDC/YOUR-REPO@id_from_OIDC"
 alarm_email  = "you@example.com"
 
 # the GitHub OIDC provider already exists once staging is applied in the same account
