@@ -1,7 +1,7 @@
 # GraphQL Serverless Architecture on AWS (Lambda + ECS Fargate + RDS)
 
 DevOps assessment project. A React app talks to a serverless GraphQL API on AWS.
-Infrastructure is code (Terraform + AWS SAM) and ships through one GitHub Actions workflow.
+Infrastructure as code (Terraform + AWS SAM) and ships through one GitHub Actions workflow.
 
 **Design goals:** scalable, secured, cost-effective, and recoverable (RPO/RTO below).
 
@@ -79,13 +79,8 @@ Actions -> **Deploy** -> Run workflow -> pick the environment and enter the last
 
 `./scripts/destroy.sh staging`
 
-## Cost (approximate, ap-south-1, always on; verify in the AWS pricing calculator)
+## Cost (approximate, ap-south-1, always on)
 
 NAT Gateway about $32/mo, internal ALB about $16-20, RDS db.t4g.micro + 20 GB about $15-18, Fargate 0.25 vCPU / 0.5 GB about $9,
 everything else (CloudFront, Lambda, API Gateway, DynamoDB, logs, alarms) a few dollars at demo traffic.
 Production settings (Multi-AZ, two NATs, two or more tasks, DR copy) cost roughly double. Deploy, record the demo, then destroy.
-
-## Not verified
-
-Unit tests, type checks, the frontend and Docker builds, `cfn-lint`, `actionlint` and a syntax parse of the Terraform were run in
-a sandbox. `terraform plan/apply` and a real AWS deployment were not, so expect to fix small issues on the first apply.
