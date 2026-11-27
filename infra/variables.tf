@@ -119,3 +119,9 @@ variable "log_retention_days" {
   type    = number
   default = 14
 }
+
+variable "github_repo_subject" {
+  type        = string
+  default     = ""
+  description = "Optional ID-based repo form GitHub puts in the OIDC sub claim, e.g. owner@123/repo@456"
+}
