@@ -1,0 +1,10 @@
+# Copy to backend.tf and fill in after creating the bucket + lock table once.
+terraform {
+  backend "s3" {
+    bucket         = "YOUR-TFSTATE-BUCKET"
+    key            = "gqlapp/terraform.tfstate"   # workspaces add env/<workspace>/ automatically
+    region         = "ap-south-1"
+    dynamodb_table = "YOUR-TFSTATE-LOCK-TABLE"
+    encrypt        = true
+  }
+}

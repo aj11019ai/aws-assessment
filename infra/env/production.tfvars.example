@@ -1,0 +1,17 @@
+environment  = "production"
+region       = "ap-south-1"
+github_repo  = "YOUR-GITHUB-USER/YOUR-REPO"
+alarm_email  = "you@example.com"
+
+# the GitHub OIDC provider already exists once staging is applied in the same account
+create_github_oidc_provider = false
+
+# production-grade settings
+single_nat_gateway           = false
+db_multi_az                  = true
+db_deletion_protection       = true
+db_skip_final_snapshot       = false
+db_backup_retention_days     = 14
+enable_dr_backup_replication = true
+fargate_min_tasks            = 2
+fargate_max_tasks            = 6

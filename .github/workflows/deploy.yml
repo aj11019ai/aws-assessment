@@ -1,0 +1,202 @@
+name: Deploy
+
+# push to main        -> test, deploy staging, (approval) deploy production
+# pull request        -> test only
+# manual run          -> choose an environment and optionally an older commit = ROLLBACK to a known-good version
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to deploy (auto = staging, then production if enabled)
+        type: choice
+        options: [auto, staging, production]
+        default: auto
+      ref:
+        description: Git SHA or tag to deploy. Leave empty for the latest commit. Set it to roll back.
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------- tests and scans
+  test:
+    if: ${{ inputs.ref == '' }}   # a rollback skips tests: the target commit was already tested
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+
+      - name: Lambda - typecheck and tests
+        working-directory: backend-lambda
+        run: npm ci && npm run typecheck && npm test
+
+      - name: Fargate - typecheck, tests, image build
+        working-directory: backend-fargate
+        run: npm ci && npm run typecheck && npm test && docker build -t graphql-fargate:ci .
+
+      - name: Frontend - typecheck and build
+        working-directory: frontend
+        run: npm ci && npm run build
+        env: { VITE_GRAPHQL_URL: "https://example.invalid/graphql", VITE_WS_URL: "wss://example.invalid/v1" }
+
+      - uses: hashicorp/setup-terraform@v3
+      - name: Terraform format and validate
+        working-directory: infra
+        run: terraform fmt -check -recursive && terraform init -backend=false && terraform validate
+
+      - uses: aws-actions/setup-sam@v2
+        with: { use-installer: true }
+      - name: SAM template lint
+        working-directory: backend-lambda
+        run: sam validate --lint --region ap-south-1
+        env: { AWS_ACCESS_KEY_ID: dummy, AWS_SECRET_ACCESS_KEY: dummy }
+
+      - name: Security scan - vulnerabilities and committed secrets (fails the build)
+        uses: aquasecurity/trivy-action@0.28.0
+        with: { scan-type: fs, scanners: "vuln,secret", severity: "HIGH,CRITICAL", ignore-unfixed: true, exit-code: "1" }
+
+  # ---------------------------------------------------------------- deployment
+  deploy:
+    needs: test
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && (needs.test.result == 'success' || needs.test.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions: { id-token: write, contents: read }
+    strategy:
+      max-parallel: 1   # staging first; if it fails, production is cancelled
+      matrix:
+        environment: ${{ fromJSON(inputs.environment == 'staging' && '["staging"]' || inputs.environment == 'production' && '["production"]' || (vars.ENABLE_PRODUCTION == 'true' && '["staging","production"]' || '["staging"]')) }}
+    # Protect the "production" GitHub Environment with required reviewers = manual approval gate
+    environment: ${{ matrix.environment }}
+    concurrency: { group: "deploy-${{ matrix.environment }}", cancel-in-progress: false }
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: "${{ inputs.ref }}" }
+
+      - name: Configure AWS credentials (OIDC, no stored keys)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ fromJSON(vars.DEPLOY_CONFIG).role_arn }}
+          aws-region: ${{ fromJSON(vars.DEPLOY_CONFIG).region }}
+
+      - name: Load deployment config (one variable, from "terraform output deploy_config")
+        env: { DEPLOY_CONFIG: "${{ vars.DEPLOY_CONFIG }}" }
+        run: |
+          echo "$DEPLOY_CONFIG" | jq -r 'to_entries[] | "CFG_\(.key | ascii_upcase)=\(.value)"' >> "$GITHUB_ENV"
+          echo "IMAGE_TAG=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          if [ "${{ matrix.environment }}" = "production" ]; then T=Canary10Percent5Minutes; else T=AllAtOnce; fi
+          echo "DEPLOY_TYPE=$T" >> "$GITHUB_ENV"
+
+      - name: Safety check - config belongs to this environment
+        run: '[ "$CFG_ENVIRONMENT" = "${{ matrix.environment }}" ] || { echo "DEPLOY_CONFIG is for $CFG_ENVIRONMENT, not ${{ matrix.environment }}"; exit 1; }'
+
+      # Remember what is live now so it can be restored if validation fails
+      - name: Record current versions (rollback targets)
+        id: prev
+        run: |
+          TD=$(aws ecs describe-services --cluster "$CFG_ECS_CLUSTER" --services "$CFG_ECS_SERVICE" --query 'services[0].taskDefinition' --output text 2>/dev/null || true)
+          LV=$(aws lambda get-alias --function-name "${CFG_PROJECT}-${CFG_ENVIRONMENT}-graphql" --name live --query FunctionVersion --output text 2>/dev/null || true)
+          [ "$TD" = "None" ] && TD=""; [ "$LV" = "None" ] && LV=""
+          echo "task_definition=$TD" >> "$GITHUB_OUTPUT"
+          echo "lambda_version=$LV" >> "$GITHUB_OUTPUT"
+
+      # 1) Lambda + API Gateway + DynamoDB (SAM). Production uses a CodeDeploy canary guarded by an alarm.
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - uses: aws-actions/setup-sam@v2
+        with: { use-installer: true }
+      - name: SAM build and deploy
+        working-directory: backend-lambda
+        run: |
+          sam build
+          sam deploy \
+            --stack-name "${CFG_PROJECT}-${CFG_ENVIRONMENT}-api" --region "$CFG_REGION" \
+            --s3-bucket "$CFG_SAM_BUCKET" --s3-prefix "$CFG_ENVIRONMENT" \
+            --capabilities CAPABILITY_IAM --no-confirm-changeset --no-fail-on-empty-changeset \
+            --parameter-overrides \
+              ProjectName="$CFG_PROJECT" Environment="$CFG_ENVIRONMENT" \
+              PrivateSubnetA="$CFG_PRIVATE_SUBNET_A" PrivateSubnetB="$CFG_PRIVATE_SUBNET_B" \
+              LambdaSecurityGroupId="$CFG_LAMBDA_SG_ID" \
+              DbHost="$CFG_DB_HOST" DbPort="$CFG_DB_PORT" DbName="$CFG_DB_NAME" DbSecretArn="$CFG_DB_SECRET_ARN" \
+              FargateUrl="$CFG_FARGATE_URL" AllowedOrigin="$CFG_SITE_URL" \
+              AlarmTopicArn="$CFG_ALARM_TOPIC_ARN" DeploymentType="$DEPLOY_TYPE"
+
+      - name: Read stack outputs
+        run: |
+          out() { aws cloudformation describe-stacks --stack-name "${CFG_PROJECT}-${CFG_ENVIRONMENT}-api" --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
+          echo "API_URL=$(out HttpApiUrl)" >> "$GITHUB_ENV"
+          echo "WS_URL=$(out WebSocketUrl)" >> "$GITHUB_ENV"
+          echo "MIGRATE_FN=$(out MigrateFunctionName)" >> "$GITHUB_ENV"
+
+      # 2) Database migrations (additive, so the previous version keeps working)
+      - name: Run database migrations
+        run: |
+          aws lambda invoke --function-name "$MIGRATE_FN" --cli-binary-format raw-in-base64-out --payload '{}' migrate-out.json >/dev/null
+          cat migrate-out.json; echo
+          if grep -q errorMessage migrate-out.json; then echo "Migration failed"; exit 1; fi
+
+      # 3) Private GraphQL on Fargate. The ECS circuit breaker rolls back by itself if tasks never become healthy.
+      - uses: aws-actions/amazon-ecr-login@v2
+      - name: Build and push image (tag = commit SHA)
+        run: |
+          docker build --platform linux/amd64 -t "$CFG_ECR_REPOSITORY_URL:$IMAGE_TAG" backend-fargate
+          docker push "$CFG_ECR_REPOSITORY_URL:$IMAGE_TAG"
+      - name: Fetch current task definition
+        run: aws ecs describe-task-definition --task-definition "$CFG_ECS_TASK_FAMILY" --query taskDefinition > task-definition.json
+      - name: Render task definition with the new image
+        id: render
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: graphql
+          image: ${{ env.CFG_ECR_REPOSITORY_URL }}:${{ env.IMAGE_TAG }}
+      - name: Deploy to ECS and wait for a stable service
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render.outputs.task-definition }}
+          service: ${{ env.CFG_ECS_SERVICE }}
+          cluster: ${{ env.CFG_ECS_CLUSTER }}
+          wait-for-service-stability: true
+          wait-for-minutes: 10
+
+      # 4) Validate the whole backend chain BEFORE publishing the frontend
+      - name: Smoke test (API Gateway -> Lambda -> RDS and -> private Fargate)
+        run: ./scripts/smoke-test.sh "$API_URL"
+
+      # 5) React app
+      - name: Build React app
+        working-directory: frontend
+        env: { VITE_GRAPHQL_URL: "${{ env.API_URL }}", VITE_WS_URL: "${{ env.WS_URL }}" }
+        run: npm ci && npm run build
+      - name: Publish to S3 and invalidate CloudFront
+        working-directory: frontend
+        run: |
+          aws s3 sync dist "s3://$CFG_SITE_BUCKET" --exclude index.html --cache-control "public,max-age=31536000,immutable"
+          aws s3 cp dist/index.html "s3://$CFG_SITE_BUCKET/index.html" --cache-control "no-cache"
+          aws cloudfront create-invalidation --distribution-id "$CFG_DISTRIBUTION_ID" --paths "/index.html" "/"
+      - name: Frontend smoke test
+        run: curl -fsS --retry 6 --retry-delay 10 "$CFG_SITE_URL" | grep -q '<div id="root">'
+
+      - name: Summary
+        if: always()
+        run: |
+          { echo "### ${CFG_ENVIRONMENT} deployment"; echo "- commit: \`$IMAGE_TAG\`"; echo "- app: $CFG_SITE_URL"; echo "- GraphQL: $API_URL"; echo "- WebSocket: $WS_URL"; } >> "$GITHUB_STEP_SUMMARY"
+
+      # Anything failed after the backend rollout: put the previous versions back
+      - name: Roll back to the previous stable version
+        if: failure()
+        run: |
+          echo "::warning::Deployment failed - restoring the previous versions"
+          if [ -n "${{ steps.prev.outputs.task_definition }}" ]; then
+            aws ecs update-service --cluster "$CFG_ECS_CLUSTER" --service "$CFG_ECS_SERVICE" --task-definition "${{ steps.prev.outputs.task_definition }}" >/dev/null
+            aws ecs wait services-stable --cluster "$CFG_ECS_CLUSTER" --services "$CFG_ECS_SERVICE" || true
+          fi
+          if [ -n "${{ steps.prev.outputs.lambda_version }}" ]; then
+            aws lambda update-alias --function-name "${CFG_PROJECT}-${CFG_ENVIRONMENT}-graphql" --name live --function-version "${{ steps.prev.outputs.lambda_version }}" >/dev/null
+          fi

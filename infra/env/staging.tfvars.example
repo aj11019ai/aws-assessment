@@ -1,0 +1,12 @@
+environment  = "staging"
+region       = "ap-south-1"
+github_repo  = "YOUR-GITHUB-USER/YOUR-REPO"
+alarm_email  = "you@example.com"
+
+# cost-optimised demo settings
+single_nat_gateway     = true
+db_multi_az            = false
+db_deletion_protection = false
+db_skip_final_snapshot = true
+fargate_min_tasks      = 1
+fargate_max_tasks      = 3
